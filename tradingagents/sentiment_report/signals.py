@@ -8,7 +8,15 @@ whatever columns are present; a missing source only removes its condition.
 
 Input frame columns (daily, all optional except ``close``): close, volume,
 funding (percent per 8h), oi_usd, perp_volume (USD), long_share (0..1), fng, social_volume, sentiment,
-active_addresses, exchange_inflow, exchange_outflow (coins), whale_transactions.
+active_addresses, exchange_inflow, exchange_outflow (coins), whale_transactions,
+oi_coins (open interest in coins), btc_close (Bitcoin close, for altcoins) and one
+``peer:<COIN>`` close column per coin of the same sector.
+
+The BTC crash of 3-5 December 2026 added four rules: a warning when the market is
+fragile (price below its 200-day average while the crowd still adds leverage), a
+Bitcoin regime filter that turns altcoin breakout buys into a watch in a BTC bear
+market, a sector buy when several coins of one narrative break out together, and a
+contrarian buy once fear is extreme and the longs have been flushed out.
 """
 
 from __future__ import annotations
@@ -44,6 +52,22 @@ class Thresholds:
     parabolic_7d: float = 2.5        # close vs. 7 days earlier
     sell_confirmations: int = 2      # euphoria conditions needed for a sell
     extreme_funding: float = -0.1    # percent per 8h; crowded shorts, contrarian watch
+    # Fragile market: price below its long average while leverage still builds.
+    trend_days: int = 200            # long moving average for the trend
+    fragile_oi_rise: float = 1.03    # open interest in coins vs. 3 days earlier, while the price fell
+    fragile_long_rise: float = 0.02  # long share this much above its 14-day mean: the crowd buys the dip
+    fragile_inflow: float = 2.0      # coins sent to exchanges vs. 14-day mean
+    fear: float = 25.0               # Fear & Greed at or below = extreme fear
+    fragile_confirmations: int = 2   # conditions needed, at least one of them about leverage
+    # Bitcoin regime: BTC below its 200- and 50-day averages turns altcoin breakout buys into a watch.
+    regime_filter: bool = True
+    regime_blocks_sector: bool = False  # sector rallies often run against BTC (quantum coins, Dec 2026)
+    # Sector: peers of the same narrative breaking out on the same or the previous day.
+    sector_min: int = 2
+    # Contrarian buy: extreme fear and the longs flushed out.
+    contra_fng: float = 20.0
+    contra_long_drop: float = 0.05   # long share this far below its 14-day mean
+    contra_oi_drop: float = 0.85     # open interest in coins at most this share of its 7-day high
 
 
 DEFAULT_THRESHOLDS = Thresholds()
@@ -52,7 +76,7 @@ DEFAULT_THRESHOLDS = Thresholds()
 @dataclass
 class Signal:
     day: pd.Timestamp
-    kind: str                        # buy | sell | watch
+    kind: str                        # buy | sell | watch | warn
     label: str
     close: float
     reasons: list[str] = field(default_factory=list)
@@ -98,6 +122,33 @@ def add_features(df: pd.DataFrame, t: Thresholds | None = None) -> pd.DataFrame:
     out["rsi"] = rsi(close)
     out["prior_high"] = close.shift(1).rolling(t.breakout_days, min_periods=10).max()
     out["ret_7d"] = close / close.shift(7)
+    out["ret_3d"] = close / close.shift(3)
+    out["ret_1d"] = close / close.shift(1)
+    out["sma_long"] = close.rolling(t.trend_days, min_periods=int(t.trend_days * 0.75)).mean()
+    out["trend"] = close / out["sma_long"]
+    if "btc_close" in out:
+        btc = out["btc_close"]
+        btc_long = btc.rolling(t.trend_days, min_periods=int(t.trend_days * 0.75)).mean()
+        btc_mid = btc.rolling(50, min_periods=40).mean()
+        out["btc_trend"] = btc / btc_long
+        # Bear regime: BTC below its long and its 50-day average; NaN while either is unknown.
+        out["btc_bear"] = ((btc < btc_long) & (btc < btc_mid)).astype(float).where(btc_long.notna() & btc_mid.notna())
+    oi_coins = out["oi_coins"] if "oi_coins" in out else (out["oi_usd"] / close if "oi_usd" in out else None)
+    if oi_coins is not None:
+        out["oi_3d"] = oi_coins / oi_coins.shift(3)
+        out["oi_from_peak"] = oi_coins / oi_coins.rolling(7, min_periods=3).max()
+    peers = [c for c in out.columns if str(c).startswith("peer:")]
+    if peers:
+        hits = pd.DataFrame(index=out.index)
+        for column in peers:
+            peer = out[column]
+            high = peer.shift(1).rolling(t.breakout_days, min_periods=10).max()
+            today = peer > high
+            # A breakout today or yesterday counts: news rallies reach coins a day apart.
+            hits[column.split(":", 1)[1]] = (today | today.shift(1, fill_value=False)).where(peer.notna(), False)
+        out["sector_breakouts"] = hits.sum(axis=1).astype(float)
+        out["sector_peers"] = float(len(peers))
+        out["sector_leaders"] = hits.apply(lambda row: ", ".join(name for name, hit in row.items() if hit), axis=1)
     if "volume" in out:
         out["volume_ratio"] = _ratio_to_past(out["volume"], 14, "median")
     if "social_volume" in out:
@@ -166,6 +217,18 @@ def detect_day(row: pd.Series, onchain_streak: int, t: Thresholds) -> list[Signa
 
     crowd_ok, crowd_reasons = _crowd_checks(row, t)
 
+    # Bitcoin regime: an altcoin breakout in a BTC bear market is only a watch.
+    btc_bear = _value(row, "btc_bear") == 1.0 and t.regime_filter
+    btc_trend = _value(row, "btc_trend")
+    regime_reason = (f"BTC-Bärenmarkt: Bitcoin {100 * (btc_trend - 1):+.0f} % zum {t.trend_days}-Tage-Schnitt "
+                     f"und unter dem 50-Tage-Schnitt" if btc_bear and btc_trend is not None else "")
+
+    def buy_or_watch(label: str, reasons: list[str], regime_applies: bool = True) -> Signal:
+        if btc_bear and regime_applies:
+            return Signal(day, "watch", f"Beobachten ({label.split('(', 1)[1].rstrip(')')}, BTC-Bärenmarkt)", close,
+                          [*reasons, regime_reason, "erst kaufen, wenn Bitcoin den Abwärtstrend verlässt"])
+        return Signal(day, "buy", label, close, reasons)
+
     # Early on-chain buy: addresses rise for days while the crowd is quiet.
     addresses = _value(row, "address_ratio")
     extension = _value(row, "extension")
@@ -175,24 +238,44 @@ def detect_day(row: pd.Series, onchain_streak: int, t: Thresholds) -> list[Signa
         and crowd_ok
         and (extension is None or extension <= t.max_extension_buy)
     ):
-        signals.append(Signal(day, "buy", "Kauf (früh, On-Chain)", close, [
+        signals.append(buy_or_watch("Kauf (früh, On-Chain)", [
             f"Aktive Adressen {addresses:.1f}× Schnitt, {onchain_streak} Tage in Folge", *crowd_reasons,
         ]))
 
     # Breakout buy: new high on rising volume, crowd not yet on board.
     prior_high = _value(row, "prior_high")
     volume = _value(row, "volume_ratio")
-    if (
+    breakout = (
         prior_high is not None
         and close > prior_high
         and (volume is None or volume >= t.volume_spike)
-        and crowd_ok
         and (extension is None or extension <= t.max_extension_buy)
-    ):
-        reasons = [f"Schluss {close:.4g} $ über dem {t.breakout_days}-Tage-Hoch {prior_high:.4g} $"]
+    )
+    breakout_reasons = []
+    if breakout:
+        breakout_reasons.append(f"Schluss {close:.4g} $ über dem {t.breakout_days}-Tage-Hoch {prior_high:.4g} $")
         if volume is not None:
-            reasons.append(f"Volumen {volume:.1f}× Median")
-        signals.append(Signal(day, "buy", "Kauf (Ausbruch, Crowd skeptisch)", close, reasons + crowd_reasons))
+            breakout_reasons.append(f"Volumen {volume:.1f}× Median")
+    sector_hits = _value(row, "sector_breakouts")
+    sector_reason = ""
+    if sector_hits is not None and sector_hits >= t.sector_min:
+        sector_reason = (f"Sektor zieht mit: {sector_hits:.0f} von {_value(row, 'sector_peers'):.0f} Partner-Coins "
+                         f"mit {t.breakout_days}-Tage-Hoch ({row.get('sector_leaders')})")
+    if breakout and crowd_ok:
+        reasons = breakout_reasons + ([sector_reason] if sector_reason else []) + crowd_reasons
+        signals.append(buy_or_watch("Kauf (Ausbruch, Crowd skeptisch)", reasons))
+    elif breakout and sector_reason:
+        # A narrative rally: the crowd is loud because the news is real, so social volume and
+        # long share do not block; overheated funding and a rush to the exchanges still do.
+        funding, inflow = _value(row, "funding"), _value(row, "inflow_ratio")
+        blocked = []
+        if funding is not None and funding >= t.hot_funding:
+            blocked.append(funding)
+        if inflow is not None and inflow >= t.inflow_jump:
+            blocked.append(inflow)
+        if not blocked:
+            signals.append(buy_or_watch("Kauf (Sektor-Ausbruch)", [*breakout_reasons, sector_reason, *crowd_reasons],
+                                        regime_applies=t.regime_blocks_sector))
 
     # Euphoria sell: several hype conditions at once.
     hype = []
@@ -226,6 +309,50 @@ def detect_day(row: pd.Series, onchain_streak: int, t: Thresholds) -> list[Signa
         hype.append(f"+{100 * (ret_7d - 1):.0f} % in 7 Tagen")
     if len(hype) >= t.sell_confirmations:
         signals.append(Signal(day, "sell", "Verkauf (Euphorie)", close, hype))
+
+    # Fragile market: below the long average, and leverage still builds instead of unwinding.
+    trend = _value(row, "trend")
+    if trend is not None and trend < 1:
+        leverage, other = [], []
+        oi_3d, ret_3d = _value(row, "oi_3d"), _value(row, "ret_3d")
+        if oi_3d is not None and ret_3d is not None and oi_3d >= t.fragile_oi_rise and ret_3d < 1:
+            leverage.append(f"Open Interest in Coins {100 * (oi_3d - 1):+.0f} % in 3 Tagen bei Kurs "
+                            f"{100 * (ret_3d - 1):+.0f} % (Dip wird gehebelt gekauft)")
+        if long_share is not None and long_shift is not None and long_share > 0.5 and long_shift >= t.fragile_long_rise:
+            leverage.append(f"Long-Anteil {100 * long_share:.0f} %, {100 * long_shift:+.0f} Punkte zum Schnitt (Crowd kauft den Fall)")
+        if funding is not None and funding >= t.neutral_funding:
+            leverage.append(f"Funding {funding:+.3f} % (Longs zahlen im Abwärtstrend)")
+        fng = _value(row, "fng")
+        if fng is not None and fng <= t.fear:
+            other.append(f"Fear & Greed {fng:.0f} (extreme Angst, aber Longs nicht ausgespült)")
+        if inflow is not None and inflow >= t.fragile_inflow:
+            other.append(f"Börsenzufluss {inflow:.1f}× Schnitt")
+        if leverage and len(leverage) + len(other) >= t.fragile_confirmations:
+            signals.append(Signal(day, "warn", "Warnung (fragiler Markt)", close, [
+                f"Kurs {100 * (trend - 1):+.0f} % zum {t.trend_days}-Tage-Schnitt", *leverage, *other,
+                "schlechte Nachrichten treffen jetzt auf viele Longs: Liquidationskaskade möglich",
+            ]))
+
+    # Contrarian buy: extreme fear and the longs flushed out, on a first up day.
+    fng = _value(row, "fng")
+    oi_peak, ret_1d = _value(row, "oi_from_peak"), _value(row, "ret_1d")
+    if fng is not None and fng <= t.contra_fng and (long_shift is not None or oi_peak is not None):
+        flushed = []
+        ok = ret_1d is not None and ret_1d > 1
+        if long_shift is not None:
+            ok &= long_shift <= -t.contra_long_drop
+            flushed.append(f"Long-Anteil {100 * long_share:.0f} %, {100 * long_shift:+.0f} Punkte zum Schnitt")
+        if oi_peak is not None:
+            ok &= oi_peak <= t.contra_oi_drop
+            flushed.append(f"Open Interest {100 * (oi_peak - 1):+.0f} % unter dem 7-Tage-Hoch")
+        if funding is not None:
+            ok &= funding <= 0
+            flushed.append(f"Funding {funding:+.3f} %")
+        if ok:
+            signals.append(Signal(day, "buy", "Kauf (Kontra, Longs ausgespült)", close, [
+                f"Fear & Greed {fng:.0f} (extreme Angst)", *flushed,
+                f"erster Tag im Plus ({100 * (ret_1d - 1):+.1f} %)",
+            ]))
 
     # Contrarian watch: crowded shorts. Only a watch, it needs price confirmation.
     if funding is not None and funding <= t.extreme_funding:
@@ -329,7 +456,8 @@ def current_stance(signals: list[Signal], features: pd.DataFrame) -> tuple[str, 
     """A one-word stance for the last day and the reason for it."""
     last_day = features.index[-1]
     recent = [s for s in signals if ((s.end_day or s.day) >= last_day - pd.Timedelta(days=3))]
-    for kind, word in (("sell", "Verkaufen / Gewinne sichern"), ("buy", "Kaufsignal aktiv")):
+    for kind, word in (("sell", "Verkaufen / Gewinne sichern"), ("warn", "Vorsicht: fragiler Markt"),
+                       ("buy", "Kaufsignal aktiv")):
         hit = next((s for s in reversed(recent) if s.kind == kind), None)
         if hit:
             return word, f"{hit.label} am {hit.day:%d.%m.}"
