@@ -380,6 +380,15 @@ uv run python -m tradingagents.sentiment_report QNT --days 90
 
 Sources that are unreachable or need a key are listed as missing in the report; only their rule conditions drop out.
 
+Besides breakout buys and euphoria sells, four rules look at the market as a whole (added after the Bitcoin crash of December 2026):
+
+- **Fragile market** (a warning): the price is below its 200-day average and the crowd still adds leverage, such as open interest in coins rising while the price falls, a rising long share or positive funding, often with extreme fear.
+- **Bitcoin regime filter:** when Bitcoin is below its 200- and 50-day averages, an altcoin's breakout and on-chain buys become a watch.
+- **Sector breakout:** a buy when at least two coins of the same narrative also reach a 20-day high on the same or the previous day; loud social volume does not block it. The sectors are a built-in list; your own `~/.tradingagents/sectors.json` (`{"Sector": ["COIN", ...]}`, or the file in `TRADINGAGENTS_SECTORS`) replaces it.
+- **Contrarian buy:** Fear & Greed at 20 or below, the long share and open interest clearly down from their recent levels, funding at or below zero, on the first up day.
+
+Prices are fetched 230 days before the period for the 200-day average, plus Bitcoin's for altcoins and up to eight sector peers.
+
 `uv run tradingagents sentiment-web` opens a local page (http://127.0.0.1:8765) over the saved reports: a tree by first letter, coin and report end date on the left, the selected report on the right, and above them a form that adds a coin from the cryptobubbles.net top 1000 (grouped by rank in packets of 100, searchable by name or ticker, coins already analysed left out). A new coin opens on an empty page; its first report starts once you pick the period (default: the last 60 days).
 
 `uv run tradingagents sentiment-refresh` re-runs every report made by an older software version, for the same coin and period (`--dry-run` only lists them, coin names limit the run, e.g. `sentiment-refresh NEAR QNT`; `--llm none` skips the written assessment and is much faster).

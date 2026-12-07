@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from tradingagents.dataflows.vendors import crypto_sentiment as sources
-from tradingagents.sentiment_report import narrative
+from tradingagents.sentiment_report import narrative, sectors
 from tradingagents.sentiment_report.signals import (
     Signal,
     Thresholds,
@@ -34,10 +34,12 @@ logger = logging.getLogger(__name__)
 
 # Version of the report logic, raised with every change to data, rules or layout, so the
 # web page can tell which reports were made by an older version.
-REPORT_VERSION = "1.1"
+REPORT_VERSION = "1.2"
 
 # Days fetched before the window so the 14- and 20-day averages are warm on day one.
 WARMUP_DAYS = 40
+# Prices (the coin's and Bitcoin's) reach further back, for the 200-day trend.
+TREND_WARMUP_DAYS = 230
 
 
 @cache
@@ -76,7 +78,8 @@ def collect(coin: str, start: date, end: date, santiment_slug: str | None = None
     fetch_from = start - timedelta(days=WARMUP_DAYS)
     coverage: dict[str, str] = {}
 
-    price, name = sources.fetch_price(coin, fetch_from, end)  # no price, no report
+    trend_from = start - timedelta(days=TREND_WARMUP_DAYS)
+    price, name = sources.fetch_price(coin, trend_from, end)  # no price, no report
     coverage["Kurs & Volumen"] = name
     frame = price
 
@@ -105,6 +108,28 @@ def collect(coin: str, start: date, end: date, santiment_slug: str | None = None
 
     attach("Social Volume & On-Chain", santiment)
 
+    if coin != "BTC":
+        def btc():
+            data, origin = sources.fetch_price("BTC", trend_from, end)
+            return data["close"].rename("btc_close"), origin
+        attach("BTC-Trend (Marktfilter)", btc)
+
+    sector_names, peer_coins = sectors.peers(coin)
+    if peer_coins:
+        loaded, missing = [], []
+        for peer in peer_coins:
+            try:
+                data, _ = sources.fetch_price(peer, fetch_from, end)
+            except sources.SourceError:
+                missing.append(peer)
+                continue
+            frame = frame.join(data["close"].rename(f"peer:{peer}"), how="left")
+            loaded.append(peer)
+        label = "Sektor " + " / ".join(sector_names)
+        coverage[label] = (f"{len(loaded)} Partner-Coins ({', '.join(loaded)})" if loaded else "fehlt")
+        if missing:
+            coverage[label] += f", ohne Kurs: {', '.join(missing)}"
+
     frame = frame[frame.index <= pd.Timestamp(end)]
     return frame, coverage
 
@@ -117,7 +142,8 @@ def llm_payload(report: Report) -> dict:
     window = report.window
     columns = [c for c in ("close", "volume", "volume_ratio", "perp_volume", "perp_spot", "perp_spot_ratio", "long_share", "funding", "oi_usd", "fng", "social_volume",
                            "social_ratio", "sentiment", "active_addresses", "exchange_inflow",
-                           "exchange_outflow", "inflow_ratio", "whale_transactions", "whale_ratio", "rsi") if c in window]
+                           "exchange_outflow", "inflow_ratio", "whale_transactions", "whale_ratio", "rsi", "trend", "btc_trend", "oi_3d",
+                           "oi_from_peak", "sector_breakouts") if c in window]
     daily = [
         {"datum": day.date().isoformat(), **{c: _num(row[c]) for c in columns}}
         for day, row in window.iterrows()

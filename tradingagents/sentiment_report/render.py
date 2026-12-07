@@ -10,7 +10,7 @@ from markdown_it import MarkdownIt
 
 from tradingagents.sentiment_report.signals import Thresholds
 
-PILL = {"buy": "p-buy", "sell": "p-sell", "watch": "p-warn"}
+PILL = {"buy": "p-buy", "sell": "p-sell", "watch": "p-warn", "warn": "p-alert"}
 
 CSS = """
 :root{--bg:#f4f6f8;--panel:#fff;--ink:#15202b;--muted:#5a6773;--line:#d9dfe5;--accent:#2b4cc4;
@@ -42,6 +42,7 @@ tr:last-child td{border-bottom:0}td.num{font-family:var(--mono);white-space:nowr
 .pill{display:inline-block;font:600 12px/1 var(--mono);padding:4px 8px;border-radius:999px;white-space:nowrap}
 .p-buy{background:var(--buy-bg);color:var(--buy)}.p-sell{background:var(--sell-bg);color:var(--sell)}
 .p-warn{background:var(--warn-bg);color:var(--warn)}
+.p-alert{background:var(--warn);color:var(--panel)}
 .md h2{font-size:19px;margin-top:8px}.md ul{margin:0;padding-left:22px}.md>*+*{margin-top:10px}
 ul{margin:0;padding-left:22px}a{color:var(--accent)}
 .note{font-size:14px;color:var(--muted);border-top:1px solid var(--line);padding-top:14px}
@@ -100,7 +101,7 @@ def chart_svg(window: pd.DataFrame, signals) -> str:
     parts.append(f'<path d="{path} L{x(n - 1):.1f} {price_bottom} L{x(0):.1f} {price_bottom} Z" style="fill:var(--accent);opacity:.08"/>')
     parts.append(f'<path d="{path}" style="fill:none;stroke:var(--ink);stroke-width:2;stroke-linejoin:round"/>')
     position = {day: i for i, day in enumerate(close.index)}
-    color = {"buy": "buy", "sell": "sell", "watch": "warn"}
+    color = {"buy": "buy", "sell": "sell", "watch": "warn", "warn": "warn"}
     for signal in signals:
         i = position.get(signal.day)
         if i is None:
@@ -110,7 +111,7 @@ def chart_svg(window: pd.DataFrame, signals) -> str:
                      f'style="stroke:var(--{c});stroke-dasharray:3 3"/>')
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="6" style="fill:var(--{c});stroke:var(--panel);stroke-width:2"/>')
         anchor = "end" if i > n - 6 else ("start" if i < 4 else "middle")
-        ty = cy - 12 if signal.kind == "sell" else cy + 22
+        ty = cy - 12 if signal.kind in ("sell", "warn") else cy + 22
         short = signal.label.split(" (")[0]
         parts.append(f'<text class="lbl" x="{cx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" '
                      f'style="fill:var(--{c})">{escape(short)} · {escape(_fmt_price(close.iloc[i]))}</text>')
@@ -123,9 +124,10 @@ def render_html(report) -> str:
     close = window["close"]
     first, last = close.iloc[0], close.iloc[-1]
     stance, why = report.stance
-    stance_color = {"Abwarten": "warn", "Kaufsignal aktiv": "buy"}.get(stance, "sell")
+    stance_color = {"Abwarten": "warn", "Kaufsignal aktiv": "buy", "Vorsicht: fragiler Markt": "warn"}.get(stance, "sell")
     buys = [s for s in report.signals if s.kind == "buy"]
     sells = [s for s in report.signals if s.kind == "sell"]
+    warnings = [s for s in report.signals if s.kind == "warn"]
     title = f"{report.coin} Sentiment-Check"
 
     rows = "".join(
@@ -146,7 +148,9 @@ def render_html(report) -> str:
     t = Thresholds()
     summary = (
         f"{len(buys)} Kaufsignal{'e' if len(buys) != 1 else ''} und {len(sells)} Verkaufssignal"
-        f"{'e' if len(sells) != 1 else ''} im Zeitraum. Lage am letzten Tag: {stance} ({why})."
+        f"{'e' if len(sells) != 1 else ''} im Zeitraum"
+        + (f", {len(warnings)} Warnung{'en' if len(warnings) != 1 else ''} (fragiler Markt)" if warnings else "")
+        + f". Lage am letzten Tag: {stance} ({why})."
     )
 
     return f"""<!doctype html><html lang="de"><head><meta charset="utf-8">
@@ -166,16 +170,20 @@ def render_html(report) -> str:
 <section><h2>Kurs und Signale</h2>
 <p class="muted">Tagesschlusskurse in USD, logarithmische Skala, Balken: Tagesvolumen relativ.</p>
 <div class="box">{chart_svg(window, report.signals)}
-<div class="legend"><span><i style="background:var(--buy)"></i>Kaufsignal</span><span><i style="background:var(--sell)"></i>Verkaufssignal</span><span><i style="background:var(--warn)"></i>Beobachten</span></div></div></section>
+<div class="legend"><span><i style="background:var(--buy)"></i>Kaufsignal</span><span><i style="background:var(--sell)"></i>Verkaufssignal</span><span><i style="background:var(--warn)"></i>Beobachten / Warnung</span></div></div></section>
 <section><h2>Die Signale im Detail</h2><div class="tbl"><table>
 <thead><tr><th>Datum</th><th>Signal</th><th>Was die Daten zeigten</th><th>Kurs</th><th>Ergebnis</th></tr></thead>
 <tbody>{rows}</tbody></table></div>
-<p class="muted" style="font-size:15px">Renditen rückblickend von Tagesschluss zu Tagesschluss: Käufe bis zum nächsten Verkaufssignal oder bis zum Ende des Zeitraums. Max. Drawdown und max. Gewinn messen ab dem Signal-Schlusskurs den schlechtesten und besten Stand bis zum Ausstieg (Tagestief und -hoch, sonst Schlusskurs), Verkaufssignale gesehen als Short bis Ende Zeitraum, Beobachtungen über 14 Tage. Das Datum nennt den Tag des Drawdowns. Die Werte stehen auch in der JSON-Datei (max_drawdown_pct, max_runup_pct, drawdown_day) für eine spätere SL/TP-Auswertung.</p></section>
+<p class="muted" style="font-size:15px">Renditen rückblickend von Tagesschluss zu Tagesschluss: Käufe bis zum nächsten Verkaufssignal oder bis zum Ende des Zeitraums. Max. Drawdown und max. Gewinn messen ab dem Signal-Schlusskurs den schlechtesten und besten Stand bis zum Ausstieg (Tagestief und -hoch, sonst Schlusskurs), Verkaufssignale gesehen als Short bis Ende Zeitraum, Beobachtungen und Warnungen über 14 Tage. Das Datum nennt den Tag des Drawdowns. Die Werte stehen auch in der JSON-Datei (max_drawdown_pct, max_runup_pct, drawdown_day) für eine spätere SL/TP-Auswertung.</p></section>
 <section><h2>Einschätzung</h2>{narrative}<p class="note">{escape(report.narrative_note)}</p></section>
 <section><h2>Regeln</h2><ul>
 <li><b>Kauf (Ausbruch):</b> Schluss über dem {t.breakout_days}-Tage-Hoch, Volumen ≥ {t.volume_spike:g}× Median, Social Volume unter {t.quiet_social:g}× Schnitt, Funding ≤ {t.neutral_funding:g} %, Long-Anteil der Perp-Konten nicht zugleich ≥ {100 * t.crowded_long:.0f} % und {100 * t.long_shift:.0f} Punkte über seinem 14-Tage-Schnitt, Börsenzufluss unter {t.inflow_jump:g}× Schnitt, Kurs höchstens {t.max_extension_buy:g}× über dem 20-Tage-Schnitt. Netto-Abfluss von Börsen an ≥ {t.outflow_days} der letzten 5 Tage wird als Bestätigung angezeigt.</li>
 <li><b>Kauf (früh, On-Chain):</b> aktive Adressen {t.onchain_days} Tage in Folge ≥ {t.onchain_rise:g}× Schnitt, Crowd noch ruhig (nur mit Santiment-Daten).</li>
 <li><b>Verkauf (Euphorie):</b> mindestens {t.sell_confirmations} von: Social Volume ≥ {t.hype_social:g}×, Open Interest ≥ {t.oi_multiple:g}× in 7 Tagen, Verhältnis Perp- zu Spot-Volumen ≥ {t.perp_spot_jump:g}× seines 14-Tage-Schnitts, Long-Anteil ≥ {100 * t.crowded_long:.0f} % und {100 * t.long_shift:.0f} Punkte über seinem 14-Tage-Schnitt, Börsenzufluss ≥ {t.inflow_jump:g}× Schnitt, Wal-Transaktionen ≥ {t.whale_jump:g}× Schnitt nach ≥ +{100 * (t.whale_rally - 1):.0f} % in 7 Tagen, Funding ≥ {t.hot_funding:g} %, RSI ≥ {t.rsi_hot:g} bei ≥ {100 * (t.extension_hot - 1):.0f} % über 20-Tage-Schnitt, ≥ +{100 * (t.parabolic_7d - 1):.0f} % in 7 Tagen.</li>
+<li><b>Kauf (Sektor-Ausbruch):</b> Ausbruch wie oben, dazu mindestens {t.sector_min} Partner-Coins desselben Narrativs mit {t.breakout_days}-Tage-Hoch am selben oder am Vortag. Lautes Social Volume und hoher Long-Anteil blockieren hier nicht, Funding ≥ {t.hot_funding:g} % oder Börsenzufluss ≥ {t.inflow_jump:g}× schon.</li>
+<li><b>Kauf (Kontra, Longs ausgespült):</b> Fear &amp; Greed ≤ {t.contra_fng:g}, Long-Anteil mindestens {100 * t.contra_long_drop:.0f} Punkte unter seinem 14-Tage-Schnitt und Open Interest in Coins höchstens {100 * t.contra_oi_drop:.0f} % seines 7-Tage-Hochs (was davon vorliegt, mindestens eins), Funding ≤ 0, erster Tag im Plus.</li>
+<li><b>BTC-Marktfilter:</b> Liegt Bitcoin unter seinem {t.trend_days}- und seinem 50-Tage-Schnitt, werden Altcoin-Käufe aus Ausbruch und On-Chain zu „Beobachten“. Sektor-Ausbrüche{"" if t.regime_blocks_sector else " nicht, weil Narrative oft gegen Bitcoin laufen"}.</li>
+<li><b>Warnung (fragiler Markt):</b> Kurs unter dem {t.trend_days}-Tage-Schnitt und mindestens {t.fragile_confirmations} von: Open Interest in Coins ≥ +{100 * (t.fragile_oi_rise - 1):.0f} % in 3 Tagen bei fallendem Kurs, Long-Anteil über 50 % und ≥ {100 * t.fragile_long_rise:.0f} Punkte über Schnitt, Funding ≥ {t.neutral_funding:g} %, Fear &amp; Greed ≤ {t.fear:g}, Börsenzufluss ≥ {t.fragile_inflow:g}× Schnitt; mindestens eine Bedingung muss den Hebel betreffen.</li>
 <li><b>Beobachten:</b> Funding ≤ {t.extreme_funding:g} % (viele Shorts). Erst mit neuem Hoch ein Kauf.</li>
 </ul><p class="muted">Fehlt eine Quelle, entfällt nur ihre Bedingung. Funding in Prozent je 8 Stunden, Tagesmittel.</p></section>
 <section><h2>Datenquellen</h2><div class="tbl"><table><thead><tr><th>Daten</th><th>Quelle</th></tr></thead>
